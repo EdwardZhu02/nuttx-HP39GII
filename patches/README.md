@@ -3,7 +3,7 @@
 Three series, all pinned to an exact upstream commit (see `scripts/config.sh`).
 They are applied with `git am`, in filename order, by `scripts/fetch-deps.sh`.
 
-## `nuttx/` — 25 patches
+## `nuttx/` — 31 patches
 
 Apache NuttX, base `1080f140`. The result is a tree that builds NuttX for
 `hp39gii:nsh` and nothing else.
@@ -35,23 +35,30 @@ Apache NuttX, base `1080f140`. The result is a tree that builds NuttX for
 | 0023 | LCD text console in 1bpp | 32 KB shadow buffer -> 4 KB; `.bss` 56,992 -> 28,576 B, heap +28,768 B |
 | 0024 | bring the MMU up from C | two-section map + CP15 from `arm_boot()`; needed before paging, `arm_head.S` cannot be used here |
 | 0025 | synchronous text pager | 3.5 MB window over NAND, filled from the abort handlers; 888/888 paged calls pass. Also fixes the abort vectors, which read the saved context from sp=0x9F after switching back to ABT mode |
+| 0026 | translate DMA buffers virtual-to-physical | `stmp3770_va2pa()`; the LCD, the GPMI and the MTD bounce buffers all call it |
+| 0027 | auto-format SmartFS, SHIFT+ON power off, GPMI DMA translation | volume probe before trusting it, power-off key sequence |
+| 0028 | run KhiCAS (giac) out of the paged window | the resident HAL/REPL (`khicas_app.cpp`) and the 3.2 MB paged engine; frame reverse map, GPMI latches, Thumb self-test |
+| 0029 | synchronous NAND program/erase, SmartFS self-heal | program and erase block until the chain reports done; engine copy falls back to the raw staging area |
+| 0030 | the defconfig turned its own paging option off | drops the stale `# CONFIG_STMP3770_PAGING is not set` that made a fresh `olddefconfig` resolve paging to `n` |
+| 0031 | serialise the LCD console, hand the shell back before teardown | a mutex around "state + panel flush" in `/dev/lcdcon`, input semaphore accounting, and `khicas_main()` posts before `delete ctx` |
 
 Patch 0021 is a plain `git diff` with a message and diffstat written by hand. It
 applies with `git am` like the others, but if you rebase the series, regenerate it
 from a real commit.
 
-## `apps/` — 1 patch
+## `apps/` — 2 patches
 
 Apache NuttX apps, base `b86baec`.
 
 | # | Subject | What it adds |
 |---|---|---|
 | 0001 | nshlib: add the `clear` command | writes `ESC[H ESC[2J`, which the LCD console and a real terminal both understand |
+| 0002 | nshlib: add the `khicas` command | calls `hp39gii_khicas_run()`, which runs the engine in its own thread |
 
 NuttX has no `clear` in NSH at this revision. Without it the only way to clear the
 panel is to let the text scroll off.
 
-## `existos/` — 2 patches
+## `existos/` — 3 patches
 
 ExistOS-For-HP39GII, base `af623357`. Both patches only touch `OSLoader/`, never
 `System/`, so the `Libs/` submodules are not needed to build anything here.
@@ -60,6 +67,7 @@ ExistOS-For-HP39GII, base `af623357`. Both patches only touch `OSLoader/`, never
 |---|---|---|
 | 0001 | NAND dump and restore firmwares over USB CDC | `OSLoader/nanddump.c`, `nandrestore.c`, `probe.c` and the build switches |
 | 0002 | dual-boot menu | `OSLoader/bootmenu.c`, `Script/build_menu.bd`, `ldr_ld_30000.script`, the NuttX hand-off fixes |
+| 0003 | move the boot menu to `0x50000` | gives the NuttX image room below the menu |
 
 The variants are selected by environment variables at CMake configure time:
 `BOOTMENU`, `RESTORE_ONLY`, `DUMP_ONLY`, `PROBE_ONLY`, plus `BOOTMENU_AUTO` and

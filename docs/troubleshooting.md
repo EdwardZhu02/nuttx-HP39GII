@@ -121,6 +121,17 @@ Usually the LCD init is racing the console, or the panel was initialised from
 Kernel threads have no stdout. Use `up_lowputc()` (polled debug UART) while
 bringing something up.
 
+**Output stops appearing while another thread keeps drawing.**
+`/dev/lcdcon` is written by the `kbd` thread, the `nandtest` thread, the
+KhiCAS thread and NSH, and before patch 0031 none of them took a lock: they
+share the scrollback, the dirty-row range and, in the LCD driver, one static
+APBH descriptor (`chains_wr`) and `lineBuffer`. A higher-priority keyboard
+thread could redraw the whole screen in the middle of another thread's write,
+leaving the dirty range inconsistent and a second command queued on channel 0
+that nobody waits for. The console now serialises "state + panel flush"; the
+blocking input wait stays outside the lock, so a holder never sleeps on a
+semaphore.
+
 ## NAND
 
 **Every GPMI access hangs, no error.**
@@ -169,14 +180,22 @@ a 64-byte ring buffer with a counting semaphore, and `read()` blocks on it. The
 device is registered in `board_late_initialize()` before the keyboard can inject,
 otherwise the semaphore is used uninitialised.
 
+**`read()` on `/dev/lcdcon` spins before it blocks.**
+`inject()` posted the semaphore on every character, but `read()` only waits
+while the ring is empty, so the count grew by one per keystroke and never came
+back down: every `read()` had to burn the stale counts first. Since patch 0031
+it posts only when a reader is actually waiting.
+
 ## KhiCAS
 
 **`quit` prints `bye` and the console never comes back.**
 The shell is blocked in `nxsem_wait()` on the semaphore that
 `hp39gii_khicas_run()` waits for; scrolling still works because that is the
-keyboard thread redrawing the console, not the shell. Posting the semaphore
-from the app after `bye` does not help, which means the app never gets that
-far: the stall is in the console write that draws `bye`. See
+keyboard thread redrawing the console, not the shell. Patch 0031 posts that
+semaphore before the engine is torn down -- the giac destructor is paged code
+on a 16 KB stack and is the one step on the exit path that can take
+arbitrarily long -- and serialises the console, which four threads used to
+write without a lock. Not verified on hardware yet; see
 [khicas.md §7.4](khicas.md#74-on-real-hardware).
 
 **`khicas` starts and then aborts in a C++ constructor at `0xFFFF_FFFF`.**

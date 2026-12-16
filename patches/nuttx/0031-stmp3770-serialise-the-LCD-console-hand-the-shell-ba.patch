@@ -1,0 +1,389 @@
+From 1822df1c7fdee7255c977ed20b8439a8764b9bf5 Mon Sep 17 00:00:00 2001
+From: ChangeJam <943645422@qq.com>
+Date: Wed, 16 Dec 2026 17:35:41 +0800
+Subject: [PATCH] stmp3770: serialise the LCD console, hand the shell back
+ before teardown
+
+The text console is written by four contexts -- the kbd thread
+(SCHED_PRIORITY_DEFAULT - 10), the nandtest thread at the same priority,
+the KhiCAS thread and NSH -- and none of them took a lock.  They all share
+the scrollback, the cursor, the dirty-row range and g_fb/g_row, and they
+all end up in portDispFlushAreaBuf(), which fills one static APBH
+descriptor (chains_wr) and one static lineBuffer and bumps the channel 0
+semaphore.  A higher-priority keyboard thread can therefore redraw the
+whole screen in the middle of another thread's write: the dirty range ends
+up inconsistent, and a second command is queued on the channel that nobody
+waits for.
+
+Serialise "state + panel flush" with a mutex in the console.  The blocking
+input wait in read() stays outside the lock, so a holder never blocks on a
+semaphore, and the panel path is polled with a bounded wait
+(driverWaitTrueF(..., 1000)), so the critical section is never unbounded.
+
+Fix the input semaphore accounting while here: inject() posted on every
+character while read() only waits while the ring is empty, so the count
+grew by one per keystroke and never came back down, and every read() spun
+through the stale counts before it could block.  Post only when a reader
+is actually waiting.
+
+KhiCAS: khicas_main() posted the shell's semaphore after delete ctx, so
+the shell stayed hostage to the giac destructor -- paged code on a 16 KB
+stack, and the one step on the exit path that can take arbitrarily long or
+never return at all.  Print "bye", post, and only then tear the engine
+down.  A run whose destructor wedges now outlives its own wait, so the
+notify is restricted to the thread this run created: otherwise the next
+"khicas" would be woken by the previous one.
+
+Not verified on hardware -- this is a static fix for a race, and the quit
+symptom needs a real unit to confirm.  Worth recording why the console
+write is not where an unbounded stall can live: every wait on that path is
+driverWaitTrueF() around a polled register, and portDelayus() reads a
+free-running counter, so a console write always terminates.  That is what
+points at the destructor.
+---
+ arch/arm/src/stmp3770/stmp3770_lcdcon.c       | 121 ++++++++++++++++--
+ .../arm/stmp3770/hp39gii/src/hp39gii_boot.c   |  25 +++-
+ .../hp39gii/src/khicas/khicas_app.cpp         |  12 +-
+ 3 files changed, 137 insertions(+), 21 deletions(-)
+
+diff --git a/arch/arm/src/stmp3770/stmp3770_lcdcon.c b/arch/arm/src/stmp3770/stmp3770_lcdcon.c
+index 30542cb9..2e7c3a30 100644
+--- a/arch/arm/src/stmp3770/stmp3770_lcdcon.c
++++ b/arch/arm/src/stmp3770/stmp3770_lcdcon.c
+@@ -5,6 +5,7 @@
+ #include "stmp3770_lcdcon.h"
+ #include <nuttx/fs/fs.h>
+ #include <nuttx/irq.h>
++#include <nuttx/mutex.h>
+ #include <nuttx/semaphore.h>
+ #include "display_up.h"
+ 
+@@ -153,6 +154,28 @@ static int  g_esc;      /* ANSI 转义状态：0=普通 1=收到 ESC 2=CSI */
+ static int  g_dirty0 = 0;
+ static int  g_dirty1 = -1;
+ 
++/* 整台机器只有一块面板，而这份控制台状态（回滚缓冲、光标、脏行区间、
++ * g_fb/g_row）连同 LCD 驱动里的 DMA 描述符和 APBH 通道 0 是**全局共享**的，
++ * 写它的上下文至少有四个：
++ *
++ *   kbd      内核线程，SCHED_PRIORITY_DEFAULT - 10（比下面两个都高），
++ *            方向键调 stmp3770_lcdcon_scroll_view()，SHIFT+ON 打一行字；
++ *   nandtest 内核线程，同优先级，启动阶段打 NAND/安装 KhiCAS 的进度；
++ *   khicas   内核线程，SCHED_PRIORITY_DEFAULT，CAS 的 REPL 全部输出；
++ *   NSH      init 任务，经 /dev/lcdcon 的 write()/read() 回显。
++ *
++ * 之前没有任何锁：键盘线程可以在 khicas 写到一半时把 g_fb 整屏重画、把
++ * chains_wr 重填一遍并再推一次 APBH 通道 0 的信号量，两个线程共用
++ * lineBuffer 和同一个描述符地址。结果是回滚缓冲/脏行区间错乱、面板上的
++ * 字不再刷新，而 APBH 通道 0 上多出来的那条命令谁都不会去等它完成。
++ *
++ * 锁只包住「改状态 + 刷面板」，不包住任何会阻塞的等待（read() 的输入
++ * 等待在锁外），所以持有者不会阻塞在信号量上；面板路径本身是轮询的，
++ * 每次等待都有上限。
++ */
++
++static mutex_t g_lcdcon_lock;
++
+ /* 把 g_fb 里的一块区域逐行刷到面板（portDispFlushAreaBuf 一次只吃一行
+  * 连续字节）。x/y 都是面板可见区坐标（0..255 / 0..127）。
+  */
+@@ -352,9 +375,13 @@ static void lcdcon_reset(void)
+ 
+ void stmp3770_lcdcon_clear(void)
+ {
++  nxmutex_lock(&g_lcdcon_lock);
++
+   lcdcon_reset();
+   lcdcon_render();
+   lcd_flush_dirty();
++
++  nxmutex_unlock(&g_lcdcon_lock);
+ }
+ 
+ static bool lcdcon_visible(void)
+@@ -412,9 +439,15 @@ static void lcdcon_newline(void)
+ 
+ void stmp3770_lcdcon_scroll_view(int lines)
+ {
+-  int max = lcdcon_max_top();
+-  int min = lcdcon_min_top();
+-  int t   = g_top + lines;
++  int max;
++  int min;
++  int t;
++
++  nxmutex_lock(&g_lcdcon_lock);
++
++  max = lcdcon_max_top();
++  min = lcdcon_min_top();
++  t   = g_top + lines;
+ 
+   if (t > max)
+     {
+@@ -428,6 +461,7 @@ void stmp3770_lcdcon_scroll_view(int lines)
+ 
+   if (t == g_top)
+     {
++      nxmutex_unlock(&g_lcdcon_lock);
+       return;
+     }
+ 
+@@ -435,6 +469,8 @@ void stmp3770_lcdcon_scroll_view(int lines)
+   g_follow = (t == max);
+   lcdcon_render();
+   lcd_flush_dirty();
++
++  nxmutex_unlock(&g_lcdcon_lock);
+ }
+ 
+ /* 擦掉光标到行尾的内容（对应终端 ESC[K）。 */
+@@ -474,7 +510,9 @@ static void lcdcon_home(void)
+   g_col  = 0;
+ }
+ 
+-void stmp3770_lcdcon_putc(int ch)
++/* 不加锁的内部版本：调用者必须已经持有 g_lcdcon_lock。 */
++
++static void lcdcon_putc(int ch)
+ {
+   /* 吞掉 ANSI 转义序列（readline 会发 ESC[K 等），只实现清屏 / 归位 /
+    * 擦到行尾这几个对终端有用的。 */
+@@ -567,14 +605,25 @@ void stmp3770_lcdcon_putc(int ch)
+   }
+ }
+ 
++void stmp3770_lcdcon_putc(int ch)
++{
++  nxmutex_lock(&g_lcdcon_lock);
++  lcdcon_putc(ch);
++  nxmutex_unlock(&g_lcdcon_lock);
++}
++
+ void stmp3770_lcdcon_puts(FAR const char *s)
+ {
++  nxmutex_lock(&g_lcdcon_lock);
++
+   while (*s)
+     {
+-      stmp3770_lcdcon_putc(*s++);
++      lcdcon_putc(*s++);
+     }
+ 
+   lcd_flush_dirty();
++
++  nxmutex_unlock(&g_lcdcon_lock);
+ }
+ 
+ /* 输入环形缓冲：键盘扫描线程把字符 inject 进来，read() 阻塞取出。 */
+@@ -586,6 +635,14 @@ static volatile size_t g_inhead;
+ static volatile size_t g_intail;
+ static sem_t g_insem;
+ 
++/* 是否有读者正阻塞在 nxsem_wait() 上。inject() 只在有读者时才 post：
++ * 无条件 post 会让计数每按一个键加一且永不归零（read() 只在环空时才
++ * wait，消耗不掉它），于是每次 read() 都要先空转着把陈旧的计数耗完，
++ * 而信号量本身成了一个无界增长的计数器。
++ */
++
++static volatile bool g_inwaiting;
++
+ void stmp3770_lcdcon_inject(char ch)
+ {
+   irqstate_t flags = enter_critical_section();
+@@ -595,12 +652,40 @@ void stmp3770_lcdcon_inject(char ch)
+     {
+       g_inbuf[g_inhead] = ch;
+       g_inhead = next;
+-      nxsem_post(&g_insem);
++
++      if (g_inwaiting)
++        {
++          g_inwaiting = false;
++          nxsem_post(&g_insem);
++        }
+     }
+ 
+   leave_critical_section(flags);
+ }
+ 
++/* 阻塞到环里至少有一个字符。**不能**持有 g_lcdcon_lock：这里可能一等等
++ * 几分钟，而键盘线程要拿同一把锁去刷面板。
++ */
++
++static void lcdcon_wait_input(void)
++{
++  for (; ; )
++    {
++      irqstate_t flags = enter_critical_section();
++
++      if (g_inhead != g_intail)
++        {
++          leave_critical_section(flags);
++          return;
++        }
++
++      g_inwaiting = true;
++      leave_critical_section(flags);
++
++      nxsem_wait(&g_insem);
++    }
++}
++
+ static ssize_t lcdcon_read(FAR struct file *filep, FAR char *buffer,
+                            size_t buflen)
+ {
+@@ -609,10 +694,9 @@ static ssize_t lcdcon_read(FAR struct file *filep, FAR char *buffer,
+   /* 标准字符设备语义：无数据时阻塞到至少一个字符，然后返回当前可用的字节。
+    * 之前是死等凑满 buflen 才返回，NSH 用 stdio 大缓冲读时永远收不到单个按键。 */
+ 
+-  while (g_inhead == g_intail)
+-    {
+-      nxsem_wait(&g_insem);
+-    }
++  lcdcon_wait_input();
++
++  nxmutex_lock(&g_lcdcon_lock);
+ 
+   while (i < buflen)
+     {
+@@ -641,18 +725,21 @@ static ssize_t lcdcon_read(FAR struct file *filep, FAR char *buffer,
+ 
+       if (ch == 0x0a)
+         {
+-          stmp3770_lcdcon_putc(0x0d);
+-          stmp3770_lcdcon_putc(0x0a);
++          lcdcon_putc(0x0d);
++          lcdcon_putc(0x0a);
+         }
+       else if (ch >= 0x20 && ch < 0x7f)
+         {
+-          stmp3770_lcdcon_putc(ch);
++          lcdcon_putc(ch);
+         }
+ 
+       buffer[i++] = ch;
+     }
+ 
+   lcd_flush_dirty();
++
++  nxmutex_unlock(&g_lcdcon_lock);
++
+   return (ssize_t)i;
+ }
+ 
+@@ -663,12 +750,17 @@ static ssize_t lcdcon_write(FAR struct file *filep,
+ {
+   size_t i;
+ 
++  nxmutex_lock(&g_lcdcon_lock);
++
+   for (i = 0; i < buflen; i++)
+     {
+-      stmp3770_lcdcon_putc(buffer[i]);
++      lcdcon_putc(buffer[i]);
+     }
+ 
+   lcd_flush_dirty();
++
++  nxmutex_unlock(&g_lcdcon_lock);
++
+   return (ssize_t)buflen;
+ }
+ 
+@@ -681,5 +773,6 @@ static const struct file_operations g_lcdcon_fops =
+ int stmp3770_lcdcon_initialize(void)
+ {
+   nxsem_init(&g_insem, 0, 0);
++  nxmutex_init(&g_lcdcon_lock);
+   return register_driver("/dev/lcdcon", &g_lcdcon_fops, 0666, NULL);
+ }
+diff --git a/boards/arm/stmp3770/hp39gii/src/hp39gii_boot.c b/boards/arm/stmp3770/hp39gii/src/hp39gii_boot.c
+index 46b959db..cece0184 100644
+--- a/boards/arm/stmp3770/hp39gii/src/hp39gii_boot.c
++++ b/boards/arm/stmp3770/hp39gii/src/hp39gii_boot.c
+@@ -331,26 +331,38 @@ FAR struct mtd_dev_s *hp39gii_nand_mtd(void)
+ #ifdef CONFIG_STMP3770_KHICAS
+ static sem_t g_khicas_done;
+ static bool  g_khicas_notified;
++static pid_t g_khicas_pid = -1;
+ 
+ /* Waking NSH from the tail of the application itself, not from the thread
+  * trampoline, removes one return path from the sequence: the console only
+  * comes back when this runs, and the engine is not a place to leave anything
+  * to a return address.
++ *
++ * khicas_main() now posts **before** it tears the engine down (the giac
++ * destructor is paged code on a 16 KB stack and is the one step that can
++ * take arbitrarily long, or never come back).  A run whose destructor wedges
++ * therefore outlives its own wait, so only the thread this run created may
++ * post: without that check the next `khicas` would be woken by the previous
++ * one and return to the shell immediately.
+  */
+ 
+ void hp39gii_khicas_notify(void)
+ {
+-  if (!g_khicas_notified)
++  if (g_khicas_notified || g_khicas_pid != nxsched_gettid())
+     {
+-      g_khicas_notified = true;
+-      nxsem_post(&g_khicas_done);
++      return;
+     }
++
++  g_khicas_notified = true;
++  nxsem_post(&g_khicas_done);
+ }
+ 
+ static int khicas_thread(int argc, FAR char **argv)
+ {
+   extern int khicas_main(int argc, char **argv);
+ 
++  g_khicas_pid = nxsched_gettid();
++
+   khicas_main(argc, argv);
+   hp39gii_khicas_notify();
+   return 0;
+@@ -362,6 +374,13 @@ int hp39gii_khicas_run(int argc, FAR char **argv)
+ 
+   nxsem_init(&g_khicas_done, 0, 0);
+   g_khicas_notified = false;
++
++  /* -1 until the thread publishes its own id: a run left over from an
++   * earlier `khicas` must not be able to post into this semaphore.
++   */
++
++  g_khicas_pid = -1;
++
+   pid = kthread_create("khicas", SCHED_PRIORITY_DEFAULT, 16384,
+                        khicas_thread, NULL);
+   if (pid < 0)
+diff --git a/boards/arm/stmp3770/hp39gii/src/khicas/khicas_app.cpp b/boards/arm/stmp3770/hp39gii/src/khicas/khicas_app.cpp
+index 6ded88c5..1320ed44 100644
+--- a/boards/arm/stmp3770/hp39gii/src/khicas/khicas_app.cpp
++++ b/boards/arm/stmp3770/hp39gii/src/khicas/khicas_app.cpp
+@@ -378,14 +378,18 @@ extern "C" int khicas_main(int argc, char **argv)
+     }
+ 
+   close(fd);
+-  delete ctx;
+   outln("bye");
+ 
+-  /* Hand the console back to the shell before returning: the caller waits on
+-   * this, and the return path out of a 3 MB paged engine is a poor place to
+-   * depend on.
++  /* Hand the console back to the shell before tearing the engine down.  The
++   * giac destructor is paged code running on this thread's 16 KB stack and is
++   * the one step in here that can take arbitrarily long -- or never come back
++   * at all -- and holding the shell's semaphore across it is what leaves
++   * `quit` without a prompt.  Writing to the console from here on is safe:
++   * the console serialises its writers.
+    */
+ 
+   hp39gii_khicas_notify();
++
++  delete ctx;
+   return 0;
+ }
+-- 
+2.51.2.windows.1
+

@@ -440,18 +440,36 @@ remount / read before trusting it, and if the 3.2 MB engine copy fails anyway
 it unlinks the partial file and runs from the raw staging area rather than
 reformatting on every boot.
 
-**Still open: `quit` does not return to the shell.** `bye` prints, the panel
-keeps working (up/down still scroll the console -- that is the keyboard thread
-redrawing, not the shell), there is no `nsh>`, and keystrokes are not echoed:
-the shell is still inside `nxsem_wait()` in `hp39gii_khicas_run()`. Posting
-that semaphore from the application itself, after `bye` and before returning,
-did not change it. That moves the stall earlier -- execution never reaches the
-statement after `outln("bye")`, so the block is inside the console write
-(`stmp3770_lcdcon_puts()` -> `portDispFlushAreaBuf()`), not in the thread's
-return path. Next attempts, in order: post before `outln("bye")`, which
-localises it to one statement; if the prompt comes back, either make that flush
-non-blocking or run the CAS in a persistent thread that never exits and leave
-the shell's wait with a timeout.
+**`quit` does not return to the shell -- two causes, patch 0031, not yet
+verified on hardware.** `bye` printed, the panel kept working (up/down still
+scroll the console -- that is the keyboard thread redrawing, not the shell),
+there was no `nsh>`, and keystrokes were not echoed: the shell was still
+inside `nxsem_wait()` in `hp39gii_khicas_run()`.
+
+*The console was not serialised.* `stmp3770_lcdcon_*` is written by four
+contexts -- the `kbd` thread at `SCHED_PRIORITY_DEFAULT - 10`, the `nandtest`
+thread at the same priority, the KhiCAS thread and NSH -- and they all share
+the scrollback, the cursor, the dirty-row range and `g_fb`/`g_row`, plus, one
+level down, the LCD driver's single static APBH descriptor and `lineBuffer`.
+A keyboard thread that redraws the screen in the middle of another thread's
+write leaves the dirty range inconsistent and a second command queued on
+channel 0 that nobody waits for. Patch 0031 puts a mutex around "state +
+panel flush"; the blocking input wait stays outside it.
+
+*The shell was hostage to the teardown.* `khicas_main()` posted the semaphore
+after `delete ctx`, and the giac destructor is paged code on a 16 KB stack --
+the one step on that path that can take arbitrarily long, or never return.
+Patch 0031 prints `bye`, posts, and only then destroys the context, and
+restricts the notify to the thread this run created so a wedged run cannot
+wake the next one.
+
+What the analysis rules out: a console write is not where an unbounded stall
+can live. Every wait on that path is `driverWaitTrueF(..., 1000)` around a
+polled register, and `portDelayus()` reads a free-running counter, so a write
+always terminates -- which is what points at the destructor. If the prompt
+still does not come back on a real unit, the next step is to move the notify
+above `outln("bye")` as well, which leaves the destructor and the last console
+write as the only two candidates.
 
 ## 8. What is reusable from ExistOS, verbatim
 

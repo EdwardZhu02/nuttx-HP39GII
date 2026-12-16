@@ -7,9 +7,9 @@ IDs and applies the patch series:
 
 | Tree | Pin | Patches | Used for |
 |---|---|---|---|
-| `apache/nuttx` | `1080f140` | 22 | the port itself |
-| `apache/nuttx-apps` | `b86baec` | 1 | NSH, `mksmartfs`, the shell, `clear` |
-| `ExistOS-For-HP39GII` | `af623357` | 2 | boot menu, recovery firmware, `elftosb` |
+| `apache/nuttx` | `1080f140` | 31 | the port itself |
+| `apache/nuttx-apps` | `b86baec` | 2 | NSH, `mksmartfs`, the shell, `clear`, `khicas` |
+| `ExistOS-For-HP39GII` | `af623357` | 3 | boot menu, recovery firmware, `elftosb` |
 
 Pins live in [`scripts/config.sh`](../scripts/config.sh). They are full commit IDs
 because the patch series only applies to exactly those trees.
